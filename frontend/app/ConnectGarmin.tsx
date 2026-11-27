@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
+import Runs from "./Runs";
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:4000";
 
@@ -115,6 +116,7 @@ export default function ConnectGarmin() {
           </button>
         )}
         {message && <p role="alert">{message}</p>}
+        <Runs onKeyRejected={refresh} />
       </section>
     );
   }
