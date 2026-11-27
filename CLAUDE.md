@@ -7,9 +7,13 @@ A monorepo for a personal running-training app that connects to Garmin Connect.
 - `backend/`: Node.js + Express + TypeScript
 - `frontend/`: Next.js (React) + TypeScript
 
-## Current scope: Garmin authentication and credential storage ONLY
+## Phase status and scope
 
-Build only the Garmin authentication flow and the secure storage that goes with it. Do NOT build activity reading, analysis, planning, AI features, workout features, or any dashboard. Do NOT write run/start scripts, Docker files, or deployment config. If a task seems to need something outside this scope, stop and ask.
+- **Phase 1: Garmin authentication and credential storage. DONE.** Do not rework it unless asked.
+- **Phase 2: Data spike, then ingestion. CURRENT.** See "Phase 2" below.
+- **Everything else is OUT OF SCOPE for now:** analysis, training-load calculations, AI/Claude features, planning, workout export, dashboards, charts. Also do NOT write run/start scripts, Docker files, or deployment config.
+
+If a task seems to need something outside the current phase, stop and ask.
 
 ## Which Garmin API: the official Garmin Connect Personal API
 
@@ -127,13 +131,83 @@ Fail fast with a clear message if a value is invalid.
 - Use Vitest. No network and no real keys in tests; inject a mock `fetch` into `tokenService`.
 - Cover: valid key exchange; rejected key is NOT saved; `/status` with no key, valid key, rejected key, and Garmin unreachable; token is cached (two `getAccessToken()` calls cause one exchange); concurrent calls share one exchange; a 401 triggers exactly one re-exchange; key file is created with mode `0600` in a `0700` directory; env var override blocks `DELETE /key` with 409; `DELETE /key` clears the file and the in-memory token; no key or token ever appears in responses or logs; error mapping never leaks raw messages.
 
+## Phase 2: Data spike, then ingestion
+
+Goal: find out exactly what the official Personal API returns for running data, then pull the user's runs into a local database. The data actually available decides the schema, so the spike comes first and ends with a hard stop.
+
+### Rules for all Phase 2 work
+
+- All Garmin calls go through ONE authenticated fetch helper, `garmin/client.ts`. It gets the token from `getAccessToken()` (Phase 1), adds `Authorization: Bearer <token>`, discards the token and retries ONCE on 401, and backs off (with a retry cap) on 429. Nothing else adds auth headers. Base host: `https://personal.connectapi.garmin.com`.
+- Read-only. This API is pull only; never attempt to write to Garmin.
+- Do not invent endpoints or response fields. Verify every endpoint and parameter against Garmin's official Personal API reference (the Swagger/OpenAPI spec linked from https://developer.garmin.com/gc-developer-program/personal/personal-api). The paths below are HINTS taken from third-party clients and are unverified:
+  - activity search: `activitylist-service/activities/search`
+  - activity summary and splits: `activity-service/activity/{id}`
+  - original activity file: `download-service/files/activity/{id}` (returns a ZIP containing the .fit)
+- Garmin's health endpoints (resting HR, HRV, sleep, etc.) have date-range windows per request; check the documented limits and split ranges accordingly.
+- Everything pulled is private health data: never log payloads (log only counts, ids, and durations), never commit data, fixtures, or files from a real account, never return raw Garmin JSON or file paths to the frontend.
+
+### Step A: the spike (throwaway scripts, then STOP)
+
+Put scripts in `backend/scripts/spike/`. They are not part of the app, not wired into routes, and write their outputs to a gitignored folder (`backend/.data/spike/`). Using the stored key and `getAccessToken()`, find out and record:
+
+1. **Activity list:** which filters work (date range, type), page size, pagination behavior, and the fields in each summary (id, start time UTC and local, type, distance, duration, avg/max HR, etc.). Units (metres, seconds, m/s?).
+2. **Activity detail:** fields available, whether splits/laps are included, whether HR-zone time is included.
+3. **FIT download:** download ONE recent run, unzip it, and decode it with Garmin's official FIT SDK (there is a JavaScript version; verify the exact npm package name and API on npm/Garmin's docs before installing). Record what the decoded file contains: per-record HR/pace/cadence/altitude, laps, session summary, HR zones, and whether fields such as VO2max, training effect, recovery time, or performance condition are present. Garmin may strip undocumented fields from API-delivered files, so do not assume; check.
+4. **Health endpoints:** which are available (e.g. resting HR, HRV, sleep), the date window limits, and the shape of one sample day.
+5. **Operational facts:** rate limiting or error behavior seen, time zone handling (UTC vs local), and any gaps (e.g. missing HR for treadmill runs).
+
+Write the findings to `docs/garmin-data-findings.md`: field names, units, limits, and short synthetic examples only. NO real values, ids, GPS coordinates, or tokens in that file.
+
+**Then STOP and report.** Do not start Step B until the user has read the findings and confirmed. State clearly which of the metrics (VO2max, training effect, HR zones, per-lap data) are and are not available.
+
+### Step B: ingestion (only after the user confirms the spike)
+
+**Storage**
+- SQLite via `better-sqlite3` (or another synchronous SQLite driver if that fails to install), with plain, versioned SQL migrations run at startup. Migrations must be idempotent.
+- DB file at `DB_FILE` (default `backend/.data/app.db`). Raw downloaded activity ZIPs under `RAW_FILES_DIR` (default `backend/.data/raw/`, directory mode `0700`). Both gitignored.
+- Propose the exact schema based on the spike findings and show it to the user before building. Principles: one row per activity keyed by Garmin's activity id; store the full original summary JSON in a column and keep the raw FIT ZIP on disk, so derived values can be recomputed later without calling Garmin again; separate tables for laps and (if available) per-zone time; store UTC start time plus the local time/time zone; store distances in metres, durations in seconds, speeds in m/s, and convert only at the display edge.
+
+**Sync**
+- `POST /api/sync` with optional body `{ since?: string }` (ISO date). Default window is the last `SYNC_DEFAULT_WEEKS` weeks (default 12) on first sync; afterwards incremental from the newest stored activity minus a small overlap.
+- Paginate through the activity list; upsert idempotently (running sync twice must not duplicate or corrupt anything).
+- Store a summary row for every activity type. Download and decode the FIT file ONLY for running-type activities (running, treadmill, trail), and mark `fit_decoded_at` so failed decodes can be retried without re-downloading successful ones.
+- Be gentle with Garmin: at most 2 concurrent requests, retry cap, backoff on 429.
+- Only one sync at a time; a second `POST /api/sync` while one runs returns 409.
+- A failure on one activity is recorded and skipped; it must not abort the whole sync.
+- `GET /api/sync/status`: `{ running, lastSyncAt, lastError?, counts: { activities, withFit } }`. No payloads.
+
+**Read endpoint**
+- `GET /api/activities?from=&to=&limit=&cursor=`: returns summaries only (id, start time, type, distance, duration, avg HR, avg pace computed from distance and duration). No raw JSON, no file paths.
+
+**Frontend (minimal)**
+- On the existing connected screen (or one new page): a "Sync" button with running/finished/error status from `/api/sync/status`, and a plain table of runs: date, distance (km), duration, avg pace (min/km), avg HR. Metric units. Nothing else: no charts, no analysis.
+- Handle `key_rejected` by sending the user back to the Connect screen.
+
+**Config additions**
+
+| Var | Purpose | Default |
+|---|---|---|
+| `DB_FILE` | SQLite database file | `backend/.data/app.db` |
+| `RAW_FILES_DIR` | Raw activity ZIPs | `backend/.data/raw` |
+| `SYNC_DEFAULT_WEEKS` | First-sync window | `12` |
+
+**Tests (Vitest, no network, no real data)**
+- Use obviously synthetic fixtures. For FIT, build a tiny synthetic file with the SDK's encoder if it has one; otherwise mock the decoder at its module boundary and say so.
+- Cover: pagination; idempotent re-sync; incremental window; 401 triggers exactly one token re-exchange; 429 backoff with retry cap; one bad activity does not abort the sync; concurrent sync returns 409; FIT is downloaded and decoded only for running types; migrations are idempotent; units stored in SI and converted only at display; `/api/activities` never returns raw JSON or file paths; no payloads in logs.
+
+### Phase 2 definition of done
+- `docs/garmin-data-findings.md` exists and the user has confirmed it.
+- A sync pulls the last N weeks of runs into SQLite with raw FIT archives on disk, and can be re-run safely.
+- The frontend shows the synced runs after pressing Sync.
+- Tests above pass; no real data or secrets in git, logs, or fixtures.
+
 ## Conventions
 
 - TypeScript strict mode, ES modules, no `any` unless unavoidable.
 - Small, focused commits. Conventional Commit messages.
 - When unsure about Garmin API behavior, check the official docs linked above rather than guessing. Do not invent endpoints or response fields.
 
-## Definition of done for this phase
+## Phase 1 definition of done (completed)
 
 - The user can open the frontend, paste a Personal API key, and see "connected".
 - The key is persisted (0600) and survives a backend restart with no further input; the access token is re-obtained automatically.
