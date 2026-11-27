@@ -9,6 +9,9 @@ const envSchema = z.object({
     .default("http://localhost:3000")
     .transform((v) => new URL(v).origin),
   GARMIN_KEY_FILE: z.string().min(1).optional(),
+  DB_FILE: z.string().min(1).optional(),
+  RAW_FILES_DIR: z.string().min(1).optional(),
+  SYNC_DEFAULT_WEEKS: z.coerce.number().int().min(1).max(520).default(12),
   GARMIN_PERSONAL_API_KEY: z
     .string()
     .optional()
@@ -20,6 +23,9 @@ export interface Config {
   frontendOrigin: string;
   keyFile: string;
   envApiKey: string | undefined;
+  dbFile: string;
+  rawFilesDir: string;
+  syncDefaultWeeks: number;
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -39,5 +45,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       v.GARMIN_KEY_FILE ?? path.join(process.cwd(), ".garmin", "personal-api-key"),
     ),
     envApiKey: v.GARMIN_PERSONAL_API_KEY,
+    dbFile: path.resolve(v.DB_FILE ?? path.join(process.cwd(), ".data", "app.db")),
+    rawFilesDir: path.resolve(v.RAW_FILES_DIR ?? path.join(process.cwd(), ".data", "raw")),
+    syncDefaultWeeks: v.SYNC_DEFAULT_WEEKS,
   };
 }
